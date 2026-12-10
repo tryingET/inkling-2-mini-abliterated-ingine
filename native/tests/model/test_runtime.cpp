@@ -764,6 +764,65 @@ bool run_ablation_layouts() {
   return ok;
 }
 
+// Two alternating conversations whose individual parked sizes (~177 MB) fit in park_mb (250 MB) but whose sum
+// (~354 MB) does not: restoring A must pop A from parked_ before parking B so both keep Reuse::Parked across
+// swaps instead of dropping B on the 2x budget check.
+bool run_park_swap_budget() {
+  RuntimeOptions opt;
+  opt.max_ctx = 2048;
+  opt.kv_fp8 = true;
+  opt.prefill_chunk = 64;
+  opt.park_mb = 250;
+  cudaStream_t s0;
+  INGINE_TEST_CUDA(cudaStreamCreate(&s0));
+  Weights w = synthetic_weights(s0);
+  INGINE_TEST_CUDA(cudaStreamDestroy(s0));
+  const auto gen = make_generator(opt, std::move(w), load_ablation({}));
+  Rng rng(17);
+  auto random_ids = [&](int n) {
+    std::vector<std::int32_t> v(static_cast<std::size_t>(n));
+    for (auto& t : v) t = std::int32_t(rng.next() % kVocab);
+    return v;
+  };
+  struct Out {
+    std::vector<std::int32_t> tokens;
+    GenerateStats stats;
+  };
+  Sampling greedy;
+  greedy.temperature = 0.f;
+  auto run_gen = [&](const std::vector<std::int32_t>& ids, int max_new) {
+    Out o;
+    o.stats = gen->generate(ids, max_new, greedy, {}, [&](std::span<const std::int32_t> t) {
+      o.tokens.insert(o.tokens.end(), t.begin(), t.end());
+      return true;
+    });
+    return o;
+  };
+  const std::vector<std::int32_t> a = random_ids(300), b = random_ids(300);
+  auto extend_prompt = [&](const std::vector<std::int32_t>& p, const Out& o) {
+    std::vector<std::int32_t> f = p;
+    f.insert(f.end(), o.tokens.begin(), o.tokens.begin() + 2);
+    const std::vector<std::int32_t> y = random_ids(20);
+    f.insert(f.end(), y.begin(), y.end());
+    return f;
+  };
+  const Out oa = run_gen(a, 16);
+  const Out ob = run_gen(b, 16);
+  const std::vector<std::int32_t> fa = extend_prompt(a, oa);
+  const std::vector<std::int32_t> fb = extend_prompt(b, ob);
+  const Out ofa = run_gen(fa, 16);
+  const Out ofb = run_gen(fb, 16);
+  const std::vector<std::int32_t> fa2 = extend_prompt(fa, ofa);
+  const Out ofa2 = run_gen(fa2, 16);
+  bool ok = report(ofa.stats.reuse == Reuse::Parked && ofa.stats.reused_tokens == int(a.size()),
+                   "park swap: first follow-up restores A from parked");
+  ok &= report(ofb.stats.reuse == Reuse::Parked && ofb.stats.reused_tokens == int(b.size()),
+               "park swap: second follow-up restores B from parked within single-slot park_mb");
+  ok &= report(ofa2.stats.reuse == Reuse::Parked && ofa2.stats.reused_tokens == int(fa.size()),
+               "park swap: third follow-up restores extended A from parked within single-slot park_mb");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -778,6 +837,7 @@ int main() {
   ok &= run(true);
   ok &= run_generator();
   ok &= run_ablation_layouts();
+  ok &= run_park_swap_budget();
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

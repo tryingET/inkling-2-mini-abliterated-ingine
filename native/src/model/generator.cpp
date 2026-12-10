@@ -267,14 +267,17 @@ class EngineGenerator final : public Generator {
         drafter_in_step && !prev.empty() && prev.size() < n && std::equal(prev.begin(), prev.end(), ids.begin());
     const bool checkpoint = !extend && !checkpoint_ids_.empty() && checkpoint_ids_.size() <= n &&
                             std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
-    Parked* parked = find_parked(ids, extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0);
+    const auto parked = find_parked(ids, extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0);
     std::size_t start = 0;
-    if (parked) {
-      // parking the live conversation may move the parked list (never evicting the one to restore)
-      const std::vector<std::int32_t> keep = parked->ids;
-      park_live(&keep);
-      unpark(*std::find_if(parked_.begin(), parked_.end(), [&](const Parked& p) { return p.ids == keep; }));
+    if (parked != parked_.end()) {
+      // Pop the conversation to restore before parking the live one: once restored it lives in the runtime
+      // state, so it must not count against park_budget_ while the displaced conversation is parked.
+      Parked incoming = std::move(*parked);
+      parked_.erase(parked);
+      park_live();
+      unpark(incoming);
       restore_checkpoint();
+      CUDA_CHECK(cudaStreamSynchronize(stream));  // queued D2D copies read incoming.data before it is freed
       start = checkpoint_ids_.size();
       stats.reuse = Reuse::Parked;
     } else if (extend) {
@@ -375,12 +378,13 @@ class EngineGenerator final : public Generator {
   }
 
   // the parked conversation whose prompt is the longest prefix of `ids`, if longer than `live` (and kMinParked)
-  Parked* find_parked(std::span<const std::int32_t> ids, std::size_t live) {
-    Parked* best = nullptr;
-    for (Parked& p : parked_)
-      if (p.ids.size() >= kMinParked && p.ids.size() > live && p.ids.size() <= ids.size() &&
-          (!best || p.ids.size() > best->ids.size()) && std::equal(p.ids.begin(), p.ids.end(), ids.begin()))
-        best = &p;
+  std::vector<Parked>::iterator find_parked(std::span<const std::int32_t> ids, std::size_t live) {
+    auto best = parked_.end();
+    for (auto it = parked_.begin(); it != parked_.end(); ++it)
+      if (it->ids.size() >= kMinParked && it->ids.size() > live && it->ids.size() <= ids.size() &&
+          (best == parked_.end() || it->ids.size() > best->ids.size()) &&
+          std::equal(it->ids.begin(), it->ids.end(), ids.begin()))
+        best = it;
     return best;
   }
 
@@ -395,9 +399,9 @@ class EngineGenerator final : public Generator {
   }
 
   // Parks the live conversation's checkpoint (the state after its last prompt; the full rows [0, n) are still
-  // in the caches) unless it is short, already parked or larger than the budget; the parked conversation with
-  // prompt `keep` (if given) stays. Never fails the request: a failed allocation disables parking.
-  void park_live(const std::vector<std::int32_t>* keep = nullptr) {
+  // in the caches) unless it is short, already parked or larger than the budget. Never fails the request: a
+  // failed allocation disables parking.
+  void park_live() {
     const std::size_t n = checkpoint_ids_.size();
     if (park_budget_ == 0 || n < kMinParked) return;
     for (Parked& p : parked_)
@@ -405,19 +409,18 @@ class EngineGenerator final : public Generator {
         p.used = ++clock_;
         return;
       }
-    auto kept = [&](const Parked& p) { return keep && p.ids == *keep; };
     // a parked prefix of this conversation is superseded by it
     std::erase_if(parked_, [&](const Parked& p) {
-      return !kept(p) && p.ids.size() < n && std::equal(p.ids.begin(), p.ids.end(), checkpoint_ids_.begin());
+      return p.ids.size() < n && std::equal(p.ids.begin(), p.ids.end(), checkpoint_ids_.begin());
     });
     const ParkLayout l = park_layout(int(n));
-    std::size_t used = 0, kept_bytes = 0;
-    for (const Parked& p : parked_) used += p.data.bytes, kept_bytes += kept(p) ? p.data.bytes : 0;
-    if (kept_bytes + l.bytes > park_budget_) return;
+    if (l.bytes > park_budget_) return;
+    std::size_t used = 0;
+    for (const Parked& p : parked_) used += p.data.bytes;
     while (used + l.bytes > park_budget_) {  // least recently used first
       auto lru = parked_.end();
       for (auto it = parked_.begin(); it != parked_.end(); ++it)
-        if (!kept(*it) && (lru == parked_.end() || it->used < lru->used)) lru = it;
+        if (lru == parked_.end() || it->used < lru->used) lru = it;
       used -= lru->data.bytes;
       parked_.erase(lru);
     }
@@ -431,7 +434,7 @@ class EngineGenerator final : public Generator {
       std::fprintf(stderr, "conversation parking disabled: %s\n", e.what());
       cudaGetLastError();  // the failed allocation is not a sticky error
       park_budget_ = 0;
-      std::erase_if(parked_, [&](const Parked& q) { return !kept(q); });
+      parked_.clear();
       return;
     }
     char* d = static_cast<char*>(p.data.p);
@@ -449,9 +452,9 @@ class EngineGenerator final : public Generator {
     parked_.push_back(std::move(p));
   }
 
-  // Puts a parked conversation back as the prompt checkpoint (restore_checkpoint() then restores it) and its
-  // full rows into the caches. It stays parked.
-  void unpark(Parked& p) {
+  // Puts a popped parked conversation back as the prompt checkpoint (restore_checkpoint() then restores it)
+  // and its full rows into the caches.
+  void unpark(const Parked& p) {
     const int n = int(p.ids.size());
     const ParkLayout l = park_layout(n);
     const char* d = static_cast<const char*>(p.data.p);
@@ -465,7 +468,6 @@ class EngineGenerator final : public Generator {
     rt_.restore_full_rows(d + l.rows, n);
     if (drafter_) drafter_->adopt_checkpoint(c + checkpoint_drafter_, n, p.context);
     checkpoint_ids_ = p.ids;
-    p.used = ++clock_;
   }
 
   // The checkpoint (on the device): target state (Runtime::save_checkpoint) | drafter context
